@@ -1,13 +1,13 @@
-import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import {
   Animated,
+  FlatList,
   PanResponder,
   Platform,
   StyleSheet,
   Text,
   View,
   useWindowDimensions,
-  type ScrollViewInstance,
   type ViewStyle,
 } from 'react-native';
 
@@ -27,8 +27,11 @@ const native = Platform.OS !== 'web';
  * Panel deslizable sobre el mapa con tres posiciones (como Airbnb):
  * escondido (asoma la manija), a media altura, o completo (tapa el mapa).
  * Se arrastra desde la manija/título; tocarla alterna entre posiciones.
+ *
+ * La lista es virtualizada: solo se montan las tarjetas cercanas a la zona visible. Con cientos de
+ * lugares, montar todas las tarjetas a la vez trababa la pantalla del mapa y podía cerrar la app.
  */
-export function NearbySheet({
+export function NearbySheet<T>({
   snap,
   animated = true,
   onSnapChange,
@@ -41,7 +44,10 @@ export function NearbySheet({
   scrollKey,
   onCompactIndexChange,
   onTopChange,
-  children,
+  data,
+  keyExtractor,
+  renderItem,
+  empty,
 }: {
   snap: SheetSnap;
   animated?: boolean;
@@ -60,7 +66,11 @@ export function NearbySheet({
   onCompactIndexChange?: (index: number) => void;
   /** Top edge of the snapped sheet, relative to its map container. */
   onTopChange?: (top: number) => void;
-  children: (layout: { compact: boolean; cardHeight: number }) => ReactNode;
+  data: readonly T[];
+  keyExtractor: (item: T) => string;
+  renderItem: (item: T, layout: { compact: boolean; cardHeight: number }) => ReactElement;
+  /** Qué mostrar cuando no hay elementos (error o sin resultados). */
+  empty?: ReactNode;
 }) {
   const { height: windowHeight } = useWindowDimensions();
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
@@ -94,7 +104,7 @@ export function NearbySheet({
   useEffect(() => {
     latest.current = { positions, snap, onSnapChange };
   });
-  const scrollRef = useRef<ScrollViewInstance>(null);
+  const listRef = useRef<FlatList<T>>(null);
   // Gesto de cierre desde la lista: con la lista en el primer elemento, seguir tirando hacia abajo
   // arrastra el panel y, al soltar, lo baja a la posición siguiente.
   const scrollOffset = useRef(0);
@@ -180,7 +190,7 @@ export function NearbySheet({
   }, [snap, positions, animated, y]);
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ y: 0, animated: false });
+    listRef.current?.scrollToOffset({ offset: 0, animated: false });
     if (compact) onCompactIndexChange?.(0);
   }, [scrollKey, compact, onCompactIndexChange]);
 
@@ -270,35 +280,56 @@ export function NearbySheet({
               </View>
             )}
           </View>
-          <Animated.ScrollView
-            ref={scrollRef}
-            style={[{ opacity: listOpacity }, compact && { height: compactHeight, flexGrow: 0, flexShrink: 0 }]}
-            scrollEnabled={snap !== 'collapsed'}
-            pagingEnabled={compact}
-            directionalLockEnabled
-            nestedScrollEnabled
-            decelerationRate={compact ? 'fast' : 'normal'}
-            scrollEventThrottle={32}
-            bounces={false}
-            {...listTouch}
-            onScroll={(event) => {
-              scrollOffset.current = event.nativeEvent.contentOffset.y;
-              if (!compact || compactHeight <= 0) return;
-              const index = Math.max(0, Math.round(event.nativeEvent.contentOffset.y / compactHeight));
-              if (scrollEndTimer.current) clearTimeout(scrollEndTimer.current);
-              // Wait for touch momentum / CSS scroll snapping to settle before moving the map.
-              scrollEndTimer.current = setTimeout(() => onCompactIndexChange?.(index), 150);
-            }}
-            contentContainerStyle={[styles.list, { gap: compact ? 0 : space.xl, paddingBottom: compact ? 0 : bottomInset + space.xl }]}
-            showsVerticalScrollIndicator={false}>
-            {Children.map(children({ compact, cardHeight: compactHeight - space.xs }), (child) => (
-              <View style={[styles.listInner, compact && { height: compactHeight, paddingBottom: space.xs }]}>{child}</View>
-            ))}
-          </Animated.ScrollView>
+          <Animated.View style={[{ opacity: listOpacity }, compact ? { height: compactHeight } : styles.listFill]}>
+            <FlatList
+              // Cada modo tiene su propia lista: en el compacto las tarjetas miden lo mismo y se pasan de a una.
+              key={compact ? 'compact' : 'list'}
+              ref={listRef}
+              // Sin alto medido todavía no hay tamaño de tarjeta: no se monta nada hasta tenerlo.
+              data={compact && compactHeight <= 0 ? [] : data}
+              extraData={compactHeight}
+              keyExtractor={keyExtractor}
+              renderItem={({ item }) => (
+                <View style={[styles.listInner, compact && { height: compactHeight, paddingBottom: space.xs }]}>
+                  {renderItem(item, { compact, cardHeight: compactHeight - space.xs })}
+                </View>
+              )}
+              getItemLayout={
+                compact ? (_data, index) => ({ length: compactHeight, offset: compactHeight * index, index }) : undefined
+              }
+              ItemSeparatorComponent={compact ? undefined : ListGap}
+              ListEmptyComponent={empty && !(compact && compactHeight <= 0) ? <View style={styles.listInner}>{empty}</View> : undefined}
+              initialNumToRender={compact ? 2 : 4}
+              maxToRenderPerBatch={4}
+              windowSize={5}
+              scrollEnabled={snap !== 'collapsed'}
+              pagingEnabled={compact}
+              directionalLockEnabled
+              nestedScrollEnabled
+              decelerationRate={compact ? 'fast' : 'normal'}
+              scrollEventThrottle={32}
+              bounces={false}
+              {...listTouch}
+              onScroll={(event) => {
+                scrollOffset.current = event.nativeEvent.contentOffset.y;
+                if (!compact || compactHeight <= 0) return;
+                const index = Math.max(0, Math.round(event.nativeEvent.contentOffset.y / compactHeight));
+                if (scrollEndTimer.current) clearTimeout(scrollEndTimer.current);
+                // Wait for touch momentum / CSS scroll snapping to settle before moving the map.
+                scrollEndTimer.current = setTimeout(() => onCompactIndexChange?.(index), 150);
+              }}
+              contentContainerStyle={[styles.list, { paddingBottom: compact ? 0 : bottomInset + space.xl }]}
+              showsVerticalScrollIndicator={false}
+            />
+          </Animated.View>
         </View>
       </Animated.View>
     </>
   );
+}
+
+function ListGap() {
+  return <View style={styles.listGap} />;
 }
 
 const styles = StyleSheet.create({
@@ -316,6 +347,8 @@ const styles = StyleSheet.create({
   titleRow: { flexDirection: 'row', alignItems: 'center', width: '100%', maxWidth: MAX_CONTENT_WIDTH, gap: space.sm },
   title: { fontSize: font.size.md, fontWeight: '800', color: colors.ink, fontFamily: font.family, textAlign: 'center' },
   subtitle: { fontSize: font.size.xs, color: colors.inkSoft, fontFamily: font.family, textAlign: 'center', marginTop: 1 },
+  listFill: { flex: 1 },
   list: { paddingHorizontal: space.lg, alignItems: 'stretch' },
+  listGap: { height: space.xl },
   listInner: { width: '100%', maxWidth: MAX_CONTENT_WIDTH, alignSelf: 'center' },
 });

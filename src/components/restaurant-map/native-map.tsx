@@ -1,13 +1,43 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { Camera, Map, Marker, ViewAnnotation, type CameraRef, type MapRef } from '@maplibre/maplibre-react-native';
-import { useEffect, useRef } from 'react';
+import {
+  Camera,
+  GeoJSONSource,
+  Images,
+  Layer,
+  Map,
+  Marker,
+  ViewAnnotation,
+  type CameraRef,
+  type GeoJSONSourceRef,
+  type MapRef,
+} from '@maplibre/maplibre-react-native';
+import { useEffect, useMemo, useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import { categoryMeta } from '@/lib/categories';
 import { colors } from '@/theme/tokens';
 
 import { useMapStyle } from './map-tones';
+import {
+  CLUSTER_MAX_ZOOM,
+  CLUSTER_RADIUS,
+  PIN_SOURCE,
+  clusterCountLayer,
+  clusterLayer,
+  pinLayer,
+  toPinCollection,
+} from './pins';
 import { type RestaurantMapProps } from './types';
+
+// Imágenes de los pines por categoría (assets/map-pins, generadas con scripts/generate-map-pins.browser.js).
+// Las claves son los nombres que usa la capa de pines: pinImageName(slug).
+const PIN_IMAGES = {
+  'pin-restaurante': require('@/assets/map-pins/pin-restaurante.png'),
+  'pin-bar': require('@/assets/map-pins/pin-bar.png'),
+  'pin-merienda': require('@/assets/map-pins/pin-merienda.png'),
+  'pin-bodegon': require('@/assets/map-pins/pin-bodegon.png'),
+  'pin-comida-rapida': require('@/assets/map-pins/pin-comida-rapida.png'),
+};
 
 // Mapa nativo (iOS/Android) con MapLibre Native. Misma interfaz y mismo estilo de mapa que index.web.tsx.
 // Lo carga index.tsx solo fuera de Expo Go (Expo Go no trae el módulo nativo de MapLibre).
@@ -25,6 +55,11 @@ export default function NativeMap({
 }: RestaurantMapProps) {
   const mapRef = useRef<MapRef>(null);
   const cameraRef = useRef<CameraRef>(null);
+  const sourceRef = useRef<GeoJSONSourceRef>(null);
+  const data = useMemo(() => toPinCollection(markers), [markers]);
+  const pins = useMemo(() => pinLayer(selectedId), [selectedId]);
+  const selected = selectedId == null ? undefined : markers.find((m) => m.id === selectedId);
+  const selectedMeta = selected && categoryMeta(selected.category);
   // En nativo, tocar un marcador también puede disparar el toque del mapa: se ignora ese segundo evento.
   const lastMarkerPress = useRef(0);
   // Estilo según el tema y el tono que eligió el usuario (Perfil → Apariencia → Tono del mapa).
@@ -66,28 +101,62 @@ export default function NativeMap({
           </Marker>
         )}
 
-        {markers.map((m) => {
-          const meta = categoryMeta(m.category);
-          const selected = m.id === selectedId;
-          return (
-            <Marker
-              key={m.id}
-              id={`restaurant-${m.id}`}
-              lngLat={[m.longitude, m.latitude]}
-              anchor="bottom"
-              onPress={() => {
+        {markers.length > 0 && (
+          <>
+            <Images images={PIN_IMAGES} />
+            <GeoJSONSource
+              ref={sourceRef}
+              id={PIN_SOURCE}
+              data={data}
+              cluster
+              clusterRadius={CLUSTER_RADIUS}
+              clusterMaxZoom={CLUSTER_MAX_ZOOM}
+              onPress={(e) => {
+                // El toque no sigue hasta el mapa (que deseleccionaría el lugar).
+                e.stopPropagation();
                 lastMarkerPress.current = Date.now();
-                onMarkerPress?.(m.id);
+                const feature = e.nativeEvent.features[0];
+                if (!feature || feature.geometry.type !== 'Point') return;
+                const clusterId = feature.properties?.cluster_id;
+                if (clusterId == null) {
+                  onMarkerPress?.(Number(feature.properties?.id));
+                  return;
+                }
+                // Tocar un grupo acerca el mapa hasta que se separa.
+                const center = feature.geometry.coordinates as [number, number];
+                sourceRef.current
+                  ?.getClusterExpansionZoom(Number(clusterId))
+                  .then((zoom) =>
+                    cameraRef.current?.easeTo({ center, zoom: Math.min(zoom, CLUSTER_MAX_ZOOM + 1), duration: 500 }),
+                  )
+                  .catch(() => {});
               }}>
-              <View accessibilityLabel={m.label} style={styles.pinWrap}>
-                <View style={[styles.pin, { backgroundColor: meta.color }, selected && styles.pinSelected]}>
-                  <Ionicons name={meta.icon} size={selected ? 20 : 15} color="#fff" />
-                </View>
-                <View style={[styles.pinTip, { borderTopColor: meta.color }]} />
+              <Layer {...clusterLayer} />
+              <Layer {...clusterCountLayer} />
+              <Layer {...pins} />
+            </GeoJSONSource>
+          </>
+        )}
+
+        {/* Solo el lugar seleccionado es una vista de React: más grande y por encima del resto. */}
+        {selected && selectedMeta && (
+          <Marker
+            key={selected.id}
+            id={`restaurant-${selected.id}`}
+            lngLat={[selected.longitude, selected.latitude]}
+            anchor="bottom"
+            onPress={() => {
+              lastMarkerPress.current = Date.now();
+              onMarkerPress?.(selected.id);
+            }}>
+            <View accessibilityLabel={selected.label} style={styles.pinWrap}>
+              <View style={[styles.pin, { backgroundColor: selectedMeta.color }]}>
+                <Ionicons name={selectedMeta.icon} size={20} color="#fff" />
               </View>
-            </Marker>
-          );
-        })}
+              <View style={[styles.pinTip, { borderTopColor: selectedMeta.color }]} />
+            </View>
+          </Marker>
+        )}
 
         {pickedPoint && (
           <ViewAnnotation
@@ -110,16 +179,16 @@ export default function NativeMap({
 const styles = StyleSheet.create({
   container: { flex: 1, overflow: 'hidden', backgroundColor: colors.mapBg },
   pinWrap: { alignItems: 'center' },
+  // Pin del lugar seleccionado. Los demás son imágenes de una capa del mapa (ver pins.ts).
   pin: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 2,
+    borderWidth: 3,
     borderColor: '#fff',
   },
-  pinSelected: { width: 44, height: 44, borderRadius: 22, borderWidth: 3 },
   pinTip: {
     width: 0,
     height: 0,

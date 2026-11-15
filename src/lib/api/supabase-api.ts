@@ -19,6 +19,8 @@ const SITE_URL = Platform.OS === 'web' && typeof location !== 'undefined' ? loca
 
 /** PostgREST: la función (con esos parámetros) no existe en la base. */
 const MISSING_FUNCTION = 'PGRST202';
+/** Filas por pedido al traer listas completas (ver fetchAll). */
+const PAGE_SIZE = 1000;
 
 export function createSupabaseApi(url: string, key: string): Api {
   const supabase = createClient(url, key, {
@@ -56,16 +58,36 @@ export function createSupabaseApi(url: string, key: string): Api {
     throw new ApiError(message);
   }
 
+  /**
+   * Trae todas las filas de una consulta, de a páginas. PostgREST corta cada respuesta en un máximo
+   * de filas (1000 por defecto en Supabase) sin avisar: sin esto, pasado ese número faltarían lugares.
+   * La consulta tiene que tener un orden estable (terminar en una columna única).
+   */
+  async function fetchAll<T>(
+    page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: PostgrestError | null; count: number | null }>,
+  ): Promise<T[]> {
+    const rows: T[] = [];
+    for (;;) {
+      const { data, error, count } = await page(rows.length, rows.length + PAGE_SIZE - 1);
+      if (error) fail(error);
+      rows.push(...(data ?? []));
+      if (!data?.length || count == null || rows.length >= count) return rows;
+    }
+  }
+
   return {
     async listApproved() {
-      const { data, error } = await supabase
-        .from('restaurants')
-        // Solo las columnas públicas: quién aportó o revisó cada lugar no se expone a visitantes sin sesión.
-        .select('id, name, category, address, menu_url, latitude, longitude, status, created_at')
-        .eq('status', 'approved')
-        .order('name');
-      if (error) fail(error);
-      return (data ?? []).map((r) => ({ ...r, submitted_by: null, reviewed_at: null, review_note: null })) as Restaurant[];
+      const data = await fetchAll((from, to) =>
+        supabase
+          .from('restaurants')
+          // Solo las columnas públicas: quién aportó o revisó cada lugar no se expone a visitantes sin sesión.
+          .select('id, name, category, address, menu_url, latitude, longitude, status, created_at', { count: 'exact' })
+          .eq('status', 'approved')
+          .order('name')
+          .order('id')
+          .range(from, to),
+      );
+      return data.map((r) => ({ ...r, submitted_by: null, reviewed_at: null, review_note: null })) as Restaurant[];
     },
 
     async listMine(userId) {
@@ -119,10 +141,15 @@ export function createSupabaseApi(url: string, key: string): Api {
     },
 
     async ratingStats() {
-      const { data, error } = await supabase.from('restaurant_rating_stats').select('restaurant_id, average, count');
-      if (error) fail(error);
+      const data = await fetchAll((from, to) =>
+        supabase
+          .from('restaurant_rating_stats')
+          .select('restaurant_id, average, count', { count: 'exact' })
+          .order('restaurant_id')
+          .range(from, to),
+      );
       const out: Record<number, RatingStats> = {};
-      for (const r of data ?? []) out[r.restaurant_id] = { average: r.average, count: r.count };
+      for (const r of data) out[r.restaurant_id] = { average: r.average, count: r.count };
       return out;
     },
 

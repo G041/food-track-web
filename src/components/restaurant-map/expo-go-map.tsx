@@ -1,12 +1,13 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useEffect, useRef } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import MapView, { Marker } from 'react-native-maps';
 
 import { categoryMeta } from '@/lib/categories';
 import { useResolvedTheme } from '@/theme/theme-store';
 import { colors } from '@/theme/tokens';
 
+import { clusterForRegion, type MapRegion } from './grid-cluster';
 import { type RestaurantMapProps } from './types';
 
 // Mapa para Expo Go: usa react-native-maps (Apple Maps en iOS), que Expo Go trae incluido.
@@ -38,6 +39,15 @@ export default function ExpoGoMap({
   }, [focus]);
 
   const initialDelta = zoomToDelta(initialZoom);
+  // Solo se dibujan los lugares de la zona visible, y agrupados si quedan muy juntos:
+  // con cientos de marcadores a la vez el mapa se traba o se cierra.
+  const [region, setRegion] = useState<MapRegion>({
+    latitude: initialCenter.latitude,
+    longitude: initialCenter.longitude,
+    latitudeDelta: initialDelta,
+    longitudeDelta: initialDelta,
+  });
+  const { pins, clusters } = useMemo(() => clusterForRegion(markers, region, selectedId), [markers, region, selectedId]);
 
   return (
     <View style={styles.container}>
@@ -54,6 +64,7 @@ export default function ExpoGoMap({
         userInterfaceStyle={theme}
         showsPointsOfInterests={false}
         showsCompass={false}
+        onRegionChangeComplete={setRegion}
         onPress={(e) => {
           const { latitude, longitude } = e.nativeEvent.coordinate;
           onPick?.({ latitude, longitude });
@@ -67,7 +78,32 @@ export default function ExpoGoMap({
           </Marker>
         )}
 
-        {markers.map((m) => {
+        {clusters.map((c) => (
+          <Marker
+            key={c.key}
+            coordinate={c}
+            anchor={{ x: 0.5, y: 0.5 }}
+            tracksViewChanges={false}
+            onPress={(e) => {
+              e.stopPropagation();
+              // Tocar un grupo acerca el mapa hasta que se separa.
+              mapRef.current?.animateToRegion(
+                {
+                  latitude: c.latitude,
+                  longitude: c.longitude,
+                  latitudeDelta: region.latitudeDelta / 3,
+                  longitudeDelta: region.longitudeDelta / 3,
+                },
+                400,
+              );
+            }}>
+            <View style={styles.cluster} accessibilityLabel={`${c.count} lugares`}>
+              <Text style={styles.clusterText}>{c.count}</Text>
+            </View>
+          </Marker>
+        ))}
+
+        {pins.map((m) => {
           const meta = categoryMeta(m.category);
           const selected = m.id === selectedId;
           return (
@@ -132,6 +168,18 @@ const styles = StyleSheet.create({
     borderLeftColor: 'transparent',
     borderRightColor: 'transparent',
   },
+  cluster: {
+    minWidth: 36,
+    height: 36,
+    paddingHorizontal: 6,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#E4572E',
+    borderWidth: 2,
+    borderColor: '#fff',
+  },
+  clusterText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   userHalo: {
     width: 26,
     height: 26,

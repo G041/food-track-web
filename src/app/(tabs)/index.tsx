@@ -5,10 +5,10 @@ import { Animated, Keyboard, Pressable, ScrollView, StyleSheet, Text, TextInput,
 
 import { ConfirmDialog } from '@/components/confirm-dialog';
 import { FadeIn, useMountTransition } from '@/components/motion';
+import { NearbyRestaurantCard, type NearbyCardActions } from '@/components/nearby-restaurant-card';
 import { NearbySheet } from '@/components/nearby-sheet';
 import { RatingDialog } from '@/components/rating-dialog';
 import { ReportDialog } from '@/components/report-dialog';
-import { RestaurantCard } from '@/components/restaurant-card';
 import { RestaurantDetailsModal } from '@/components/restaurant-details-modal';
 import RestaurantMap, { type MapMarker } from '@/components/restaurant-map';
 import { AppText, Button, Chip } from '@/components/ui';
@@ -42,7 +42,8 @@ export default function MapScreen() {
   const { data: stats = {} } = useRatingStats();
   const { data: myRatings = {} } = useMyRatings(session?.userId);
   const { data: favoriteIds = [] } = useFavorites(session?.userId);
-  const toggleFavorite = useToggleFavorite(session?.userId);
+  const { mutate: setFavorite } = useToggleFavorite(session?.userId);
+  const signedIn = !!session;
   const openMenu = useMenuViewer((s) => s.open);
   const { search, setSearch, category, setCategory, selectedId, select } = useMapFilters();
   const { location, denied, locate } = useUserLocation();
@@ -64,7 +65,8 @@ export default function MapScreen() {
   const [askLogin, setAskLogin] = useState(false);
   const activeCategory = category ? categoryMeta(category) : null;
   const favorites = useMemo(() => new Set(favoriteIds), [favoriteIds]);
-  const detailsRestaurant = restaurants.find((r) => r.id === detailsId);
+  const byId = useMemo(() => new Map(restaurants.map((r) => [r.id, r])), [restaurants]);
+  const detailsRestaurant = detailsId == null ? undefined : byId.get(detailsId);
 
   const visible = useMemo(() => {
     const q = normalize(search);
@@ -85,7 +87,7 @@ export default function MapScreen() {
     return withDistance;
   }, [visible, location]);
 
-  const nearbyKey = nearby.map(({ r }) => r.id).join(',');
+  const nearbyKey = useMemo(() => nearby.map(({ r }) => r.id).join(','), [nearby]);
   const compactRestaurant = nearby[Math.min(compactIndex, nearby.length - 1)]?.r;
   const previewFocus = useMemo(() => compactRestaurant ? {
     latitude: compactRestaurant.latitude,
@@ -97,13 +99,11 @@ export default function MapScreen() {
     select(compactRestaurant.id);
   }, [snap, compactRestaurant, select, nearbyKey]);
 
-  const markers: MapMarker[] = visible.map((r) => ({
-    id: r.id,
-    latitude: r.latitude,
-    longitude: r.longitude,
-    category: r.category,
-    label: r.name,
-  }));
+  // Referencia estable: el mapa solo recalcula sus pines y grupos cuando cambia la lista filtrada.
+  const markers = useMemo<MapMarker[]>(
+    () => visible.map((r) => ({ id: r.id, latitude: r.latitude, longitude: r.longitude, category: r.category, label: r.name })),
+    [visible],
+  );
 
   const showResults = searchFocused && search.length > 0;
   const count = visible.length;
@@ -119,11 +119,21 @@ export default function MapScreen() {
     setSearchFocused(false);
   }
 
-  function locateOnMap(r: Restaurant) {
-    select(r.id);
-    setFocus({ latitude: r.latitude, longitude: r.longitude, zoom: 16 });
-    setSnap('collapsed');
-  }
+  // Un solo juego de acciones para todas las tarjetas, estable entre renders (ver NearbyRestaurantCard).
+  const cardActions = useMemo<NearbyCardActions>(
+    () => ({
+      toggleFavorite: (r, on) => (signedIn ? setFavorite({ id: r.id, on }) : setAskLogin(true)),
+      locate: (r) => {
+        select(r.id);
+        setFocus({ latitude: r.latitude, longitude: r.longitude, zoom: 16 });
+        setSnap('collapsed');
+      },
+      openMenu: (r) => openMenu({ id: r.id, name: r.name, url: r.menu_url, category: r.category }),
+      rate: setRatingFor,
+      report: setReportFor,
+    }),
+    [signedIn, setFavorite, select, setSnap, openMenu],
+  );
 
   async function centerOnMe() {
     const coords = location ?? (await locate());
@@ -136,7 +146,7 @@ export default function MapScreen() {
         markers={markers}
         selectedId={selectedId}
         onMarkerPress={(id) => {
-          const r = restaurants.find((x) => x.id === id);
+          const r = byId.get(id);
           if (r) choose(r);
         }}
         onMapPress={() => {
@@ -181,43 +191,39 @@ export default function MapScreen() {
           <Pressable style={styles.locate} onPress={centerOnMe} accessibilityLabel="Centrar en mi ubicación">
             <Ionicons name={denied ? 'navigate-circle-outline' : 'navigate'} size={22} color={colors.ink} style={[styles.locateIcon, !denied && styles.locateArrow]} />
           </Pressable>
-        }>
-        {({ compact, cardHeight }) => isError ? (
-          <View style={styles.empty}>
-            <AppText variant="heading">No pudimos cargar los lugares</AppText>
-            <Button title="Reintentar" icon="refresh" onPress={() => refetch()} />
-          </View>
-        ) : !isLoading && nearby.length === 0 ? (
-          <View style={styles.empty}>
-            <Ionicons name={onlyFavorites ? 'heart-outline' : 'search'} size={32} color={colors.inkMuted} />
-            <AppText variant="small" style={{ textAlign: 'center' }}>
-              {onlyFavorites
-                ? 'Todavía no guardaste favoritos. Tocá el ♥ de una tarjeta para guardarla.'
-                : 'No hay lugares con estos filtros.'}
-            </AppText>
-          </View>
-        ) : (
-          nearby.map(({ r, d }) => (
-            <RestaurantCard
-              key={r.id}
-              framed
-              compactHeight={compact ? cardHeight : undefined}
-              restaurant={r}
-              distance={d}
-              stats={stats[r.id]}
-              myRating={myRatings[r.id]}
-              favorite={favorites.has(r.id)}
-              highlighted={r.id === selectedId}
-              onToggleFavorite={() => (session ? toggleFavorite.mutate({ id: r.id, on: !favorites.has(r.id) }) : setAskLogin(true))}
-              onLocate={() => locateOnMap(r)}
-              onOpenMenu={() => openMenu({ id: r.id, name: r.name, url: r.menu_url, category: r.category })}
-              onRate={() => setRatingFor(r)}
-              onDirections={() => openDirections(r.latitude, r.longitude)}
-              onReport={() => setReportFor(r)}
-            />
-          ))
+        }
+        data={nearby}
+        keyExtractor={nearbyItemKey}
+        empty={
+          isError ? (
+            <View style={styles.empty}>
+              <AppText variant="heading">No pudimos cargar los lugares</AppText>
+              <Button title="Reintentar" icon="refresh" onPress={() => refetch()} />
+            </View>
+          ) : !isLoading ? (
+            <View style={styles.empty}>
+              <Ionicons name={onlyFavorites ? 'heart-outline' : 'search'} size={32} color={colors.inkMuted} />
+              <AppText variant="small" style={{ textAlign: 'center' }}>
+                {onlyFavorites
+                  ? 'Todavía no guardaste favoritos. Tocá el ♥ de una tarjeta para guardarla.'
+                  : 'No hay lugares con estos filtros.'}
+              </AppText>
+            </View>
+          ) : undefined
+        }
+        renderItem={({ r, d }, { compact, cardHeight }) => (
+          <NearbyRestaurantCard
+            restaurant={r}
+            distance={d}
+            compactHeight={compact ? cardHeight : undefined}
+            stats={stats[r.id]}
+            myRating={myRatings[r.id]}
+            favorite={favorites.has(r.id)}
+            highlighted={r.id === selectedId}
+            actions={cardActions}
+          />
         )}
-      </NearbySheet>
+      />
 
       {/* Búsqueda + categorías (por encima del panel) */}
       <View style={[styles.top, { paddingTop: headerTop }]} pointerEvents="box-none">
@@ -348,7 +354,7 @@ export default function MapScreen() {
           onClose={() => setDetailsId(null)}
           onToggleFavorite={() => {
             if (session) {
-              toggleFavorite.mutate({ id: detailsRestaurant.id, on: !favorites.has(detailsRestaurant.id) });
+              setFavorite({ id: detailsRestaurant.id, on: !favorites.has(detailsRestaurant.id) });
             } else {
               setDetailsId(null);
               setAskLogin(true);
@@ -392,6 +398,8 @@ export default function MapScreen() {
     </View>
   );
 }
+
+const nearbyItemKey = ({ r }: { r: Restaurant }) => String(r.id);
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: colors.bg },
